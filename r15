@@ -1,0 +1,742 @@
+-- Local-only R15 NSFW visual + clone interaction (only you can see this)
+-- Run in your executor. Client-side only: no remotes, no replication.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local SoundService = game:GetService("SoundService")
+
+local player = Players.LocalPlayer
+
+local CONFIG = {
+    TriggerDistance = 4,
+    SpawnDistance = 10,
+    FemaleSpawnOffsetX = 6,
+    ReleaseKey = Enum.KeyCode.Q,
+    ClapSoundId = "rbxassetid://7506095280", -- change this if you want a different clap/slap sound
+}
+
+local ACTIVE = {
+    maleClone = nil,
+    femaleClone = nil,
+    conn = nil,
+    originalC0 = {},
+    stopRequested = false,
+    cooldownUntil = 0,
+    activeMode = nil, -- "getFucked" | "fuckFemale" | nil
+    basePos = nil,
+    yaw = nil,
+    groundY = nil,
+    jiggleWelds = {},
+    femaleJiggleWelds = {},
+    lastImpact = -1,
+    clapSound = nil,
+    maleHomeCF = nil,
+    femaleHomeCF = nil,
+}
+
+local function getMotor(char, partName, motorName)
+    local part = char:FindFirstChild(partName)
+    if not part then return nil end
+    local m = part:FindFirstChild(motorName)
+    if m and m:IsA("Motor6D") then return m end
+    return nil
+end
+
+local function cacheC0(key, motor)
+    if motor and not ACTIVE.originalC0[key] then
+        ACTIVE.originalC0[key] = motor.C0
+    end
+end
+
+local function restoreMotor(key, char, partName, motorName)
+    local motor = getMotor(char, partName, motorName)
+    local c0 = ACTIVE.originalC0[key]
+    if motor and c0 then
+        motor.C0 = c0
+    end
+end
+
+local function makePart(parent, name, size, color, material)
+    local p = Instance.new("Part")
+    p.Name = name
+    p.Size = size
+    p.Color = color
+    p.Material = material or Enum.Material.SmoothPlastic
+    p.CanCollide = false
+    p.CanQuery = false
+    p.CanTouch = false
+    p.Massless = true
+    p.Anchored = false
+    p.CastShadow = false
+    p.Parent = parent
+    return p
+end
+
+local function weldTo(part, attachTo, c0)
+    local w = Instance.new("Weld")
+    w.Part0 = attachTo
+    w.Part1 = part
+    w.C0 = c0 or CFrame.new()
+    w.Parent = part
+    return w
+end
+
+local function addMesh(part, meshType, scale)
+    local m = Instance.new("SpecialMesh")
+    m.MeshType = meshType or Enum.MeshType.Sphere
+    if scale then m.Scale = scale end
+    m.Parent = part
+    return m
+end
+
+local function ensureFace(character)
+    local head = character:FindFirstChild("Head")
+    if not head then return end
+    local face = head:FindFirstChild("face")
+    if not face then
+        for _, d in ipairs(head:GetChildren()) do
+            if d:IsA("Decal") and d.Name:lower() == "face" then
+                face = d
+                break
+            end
+        end
+    end
+    if not face then
+        face = Instance.new("Decal")
+        face.Name = "face"
+        face.Face = Enum.NormalId.Front
+        face.Texture = "rbxasset://textures/face.png"
+        face.Parent = head
+    end
+    face.Transparency = 0
+end
+
+local function ensureClapSound()
+    if ACTIVE.clapSound and ACTIVE.clapSound.Parent then return ACTIVE.clapSound end
+    local s = Instance.new("Sound")
+    s.Name = "NyxClap"
+    s.SoundId = CONFIG.ClapSoundId
+    s.Volume = 1
+    s.RollOffMaxDistance = 60
+    s.Parent = SoundService
+    ACTIVE.clapSound = s
+    return s
+end
+
+local function playClap()
+    local s = ensureClapSound()
+    if not s then return end
+    s.SoundId = CONFIG.ClapSoundId
+    pcall(function() s:Play() end)
+end
+
+local function stripCharacter(character)
+    local function strip(obj)
+        if obj:IsA("Shirt") or obj:IsA("Pants") or obj:IsA("ShirtGraphic")
+            or obj:IsA("Accessory") or obj:IsA("Accoutrement")
+            or obj:IsA("Clothing") or obj:IsA("CharacterMesh")
+            or obj:IsA("LayeredClothing") or obj:IsA("SurfaceAppearance")
+            or obj:IsA("WrapLayer") or obj:IsA("WrapTarget") then
+            obj:Destroy()
+        end
+    end
+    for _, obj in ipairs(character:GetDescendants()) do strip(obj) end
+    character.DescendantAdded:Connect(function(obj)
+        task.defer(function()
+            if obj and obj.Parent then strip(obj) end
+        end)
+    end)
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid then pcall(function() humanoid:RemoveAccessories() end) end
+end
+
+local function applySkin(character, skinColor)
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then return end
+    local bodyColors = character:FindFirstChildOfClass("BodyColors")
+    if not bodyColors then
+        bodyColors = Instance.new("BodyColors")
+        bodyColors.Name = "BodyColors"
+        bodyColors.Parent = character
+    end
+    bodyColors.HeadColor3 = skinColor
+    bodyColors.LeftArmColor3 = skinColor
+    bodyColors.RightArmColor3 = skinColor
+    bodyColors.LeftLegColor3 = skinColor
+    bodyColors.RightLegColor3 = skinColor
+    bodyColors.TorsoColor3 = skinColor
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA("BasePart") then
+            if part.Name == "HumanoidRootPart" then
+                part.Transparency = 1
+                part.CanCollide = false
+            else
+                part.Color = skinColor
+                part.Material = Enum.Material.SmoothPlastic
+                part.Transparency = 0
+                part.LocalTransparencyModifier = 0
+                if part:IsA("MeshPart") then pcall(function() part.TextureID = "" end) end
+            end
+        end
+    end
+    ensureFace(character)
+end
+
+local function clearNSFW(character)
+    for _, obj in ipairs(character:GetDescendants()) do
+        if obj:IsA("BasePart") and (obj.Name:match("^NSFW_") or obj.Name:match("^CLONE_")) then
+            obj:Destroy()
+        end
+    end
+end
+
+local function registerJiggle(targetTable, weld, amp, axis)
+    table.insert(targetTable, {
+        weld = weld, baseC0 = weld.C0, amp = amp or 0.08, axis = axis or "y",
+        offset = Vector3.new(0, 0, 0), vel = Vector3.new(0, 0, 0),
+    })
+end
+
+local function addFemaleParts(character, jiggleTable)
+    local SKIN        = Color3.fromRGB(246, 215, 187)
+    local AREOLA      = Color3.fromRGB(198, 140, 130)
+    local NIPPLE      = Color3.fromRGB(176, 112, 108)
+    local VULVA_OUTER = Color3.fromRGB(214, 160, 145)
+    local VULVA_INNER = Color3.fromRGB(186, 112, 118)
+    local INNER_DEEP  = Color3.fromRGB(150, 78, 88)
+    local BUTT_HOLE   = Color3.fromRGB(120, 72, 78)
+
+    local upperTorso = character:FindFirstChild("UpperTorso")
+    local lowerTorso = character:FindFirstChild("LowerTorso")
+    if not upperTorso or not lowerTorso then return end
+
+    local leftBreast = makePart(character, "NSFW_LeftBreast", Vector3.new(0.8, 0.8, 0.8), SKIN)
+    addMesh(leftBreast, Enum.MeshType.Sphere, Vector3.new(1.05, 0.95, 1.08))
+    registerJiggle(jiggleTable, weldTo(leftBreast, upperTorso, CFrame.new(-0.30, 0.12, -0.48)), 0.10, "y")
+
+    local rightBreast = makePart(character, "NSFW_RightBreast", Vector3.new(0.8, 0.8, 0.8), SKIN)
+    addMesh(rightBreast, Enum.MeshType.Sphere, Vector3.new(1.05, 0.95, 1.08))
+    registerJiggle(jiggleTable, weldTo(rightBreast, upperTorso, CFrame.new(0.30, 0.12, -0.48)), 0.10, "y")
+
+    local leftAreola = makePart(character, "NSFW_LeftAreola", Vector3.new(0.24, 0.24, 0.05), AREOLA)
+    addMesh(leftAreola, Enum.MeshType.Sphere, Vector3.new(1, 1, 0.35))
+    registerJiggle(jiggleTable, weldTo(leftAreola, upperTorso, CFrame.new(-0.30, 0.10, -0.89)), 0.10, "y")
+
+    local rightAreola = makePart(character, "NSFW_RightAreola", Vector3.new(0.24, 0.24, 0.05), AREOLA)
+    addMesh(rightAreola, Enum.MeshType.Sphere, Vector3.new(1, 1, 0.35))
+    registerJiggle(jiggleTable, weldTo(rightAreola, upperTorso, CFrame.new(0.30, 0.10, -0.89)), 0.10, "y")
+
+    local leftNipple = makePart(character, "NSFW_LeftNipple", Vector3.new(0.10, 0.10, 0.07), NIPPLE)
+    addMesh(leftNipple, Enum.MeshType.Sphere, Vector3.new(1, 1, 0.8))
+    registerJiggle(jiggleTable, weldTo(leftNipple, upperTorso, CFrame.new(-0.30, 0.10, -0.92)), 0.10, "y")
+
+    local rightNipple = makePart(character, "NSFW_RightNipple", Vector3.new(0.10, 0.10, 0.07), NIPPLE)
+    addMesh(rightNipple, Enum.MeshType.Sphere, Vector3.new(1, 1, 0.8))
+    registerJiggle(jiggleTable, weldTo(rightNipple, upperTorso, CFrame.new(0.30, 0.10, -0.92)), 0.10, "y")
+
+    local leftButt = makePart(character, "NSFW_LeftButt", Vector3.new(1.3, 1.2, 1.25), SKIN)
+    addMesh(leftButt, Enum.MeshType.Sphere, Vector3.new(1.05, 0.95, 1.1))
+    registerJiggle(jiggleTable, weldTo(leftButt, lowerTorso, CFrame.new(-0.36, -0.18, 0.56)), 0.18, "z")
+
+    local rightButt = makePart(character, "NSFW_RightButt", Vector3.new(1.3, 1.2, 1.25), SKIN)
+    addMesh(rightButt, Enum.MeshType.Sphere, Vector3.new(1.05, 0.95, 1.1))
+    registerJiggle(jiggleTable, weldTo(rightButt, lowerTorso, CFrame.new(0.36, -0.18, 0.56)), 0.18, "z")
+
+    local buttRing = makePart(character, "NSFW_ButtRing", Vector3.new(0.20, 0.22, 0.06), Color3.fromRGB(170, 120, 110))
+    addMesh(buttRing, Enum.MeshType.Sphere, Vector3.new(1, 1, 0.25))
+    weldTo(buttRing, lowerTorso, CFrame.new(0, -0.18, 0.52))
+
+    local buttHole = makePart(character, "NSFW_ButtHole", Vector3.new(0.14, 0.16, 0.08), BUTT_HOLE)
+    addMesh(buttHole, Enum.MeshType.Sphere, Vector3.new(1, 1, 0.45))
+    weldTo(buttHole, lowerTorso, CFrame.new(0, -0.18, 0.55))
+
+    local leftLabia = makePart(character, "NSFW_LeftLabia", Vector3.new(0.18, 0.42, 0.15), VULVA_OUTER)
+    addMesh(leftLabia, Enum.MeshType.Sphere, Vector3.new(1, 1, 0.85))
+    weldTo(leftLabia, lowerTorso, CFrame.new(-0.08, -0.20, -0.50))
+
+    local rightLabia = makePart(character, "NSFW_RightLabia", Vector3.new(0.18, 0.42, 0.15), VULVA_OUTER)
+    addMesh(rightLabia, Enum.MeshType.Sphere, Vector3.new(1, 1, 0.85))
+    weldTo(rightLabia, lowerTorso, CFrame.new(0.08, -0.20, -0.50))
+
+    local innerOpening = makePart(character, "NSFW_VaginaInner", Vector3.new(0.20, 0.34, 0.20), VULVA_INNER)
+    addMesh(innerOpening, Enum.MeshType.Sphere, Vector3.new(0.95, 1, 1))
+    weldTo(innerOpening, lowerTorso, CFrame.new(0, -0.20, -0.52))
+
+    local deepInside = makePart(character, "NSFW_VaginaDeep", Vector3.new(0.16, 0.26, 0.18), INNER_DEEP)
+    addMesh(deepInside, Enum.MeshType.Sphere, Vector3.new(0.9, 1, 1))
+    weldTo(deepInside, lowerTorso, CFrame.new(0, -0.20, -0.45))
+
+    local slit = makePart(character, "NSFW_Slit", Vector3.new(0.05, 0.28, 0.06), Color3.fromRGB(130, 60, 72))
+    addMesh(slit, Enum.MeshType.Sphere, Vector3.new(1, 1, 0.45))
+    weldTo(slit, lowerTorso, CFrame.new(0, -0.20, -0.58))
+
+    local clitHood = makePart(character, "NSFW_ClitHood", Vector3.new(0.07, 0.07, 0.05), VULVA_OUTER)
+    addMesh(clitHood, Enum.MeshType.Sphere, Vector3.new(1, 0.8, 0.8))
+    weldTo(clitHood, lowerTorso, CFrame.new(0, -0.02, -0.52))
+end
+
+local function addMaleParts(character)
+    local SHAFT = Color3.fromRGB(235, 188, 160)
+    local TIP   = Color3.fromRGB(235, 145, 160)
+    local BALL  = Color3.fromRGB(236, 198, 170)
+    local RIDGE = Color3.fromRGB(225, 150, 145)
+
+    local lowerTorso = character:FindFirstChild("LowerTorso")
+    if not lowerTorso then return end
+
+    local groinY = -0.48
+    local groinZ = -0.52
+    local shaftLen = 1.5
+    local shaftDia = 0.34
+
+    local leftBall = makePart(character, "CLONE_LeftBall", Vector3.new(0.36, 0.34, 0.36), BALL)
+    addMesh(leftBall, Enum.MeshType.Sphere, Vector3.new(1, 0.95, 1))
+    weldTo(leftBall, lowerTorso, CFrame.new(-0.12, groinY - 0.16, groinZ + 0.10))
+
+    local rightBall = makePart(character, "CLONE_RightBall", Vector3.new(0.36, 0.34, 0.36), BALL)
+    addMesh(rightBall, Enum.MeshType.Sphere, Vector3.new(1, 0.95, 1))
+    weldTo(rightBall, lowerTorso, CFrame.new(0.12, groinY - 0.16, groinZ + 0.10))
+
+    local shaftBase = makePart(character, "CLONE_ShaftBase", Vector3.new(0.34, 0.34, 0.34), SHAFT)
+    addMesh(shaftBase, Enum.MeshType.Sphere, Vector3.new(1, 1, 1))
+    weldTo(shaftBase, lowerTorso, CFrame.new(0, groinY, groinZ))
+
+    local shaft = makePart(character, "CLONE_Shaft", Vector3.new(shaftLen, shaftDia, shaftDia), SHAFT)
+    addMesh(shaft, Enum.MeshType.Cylinder, Vector3.new(1, 1, 1))
+    weldTo(shaft, lowerTorso, CFrame.new(0, groinY, groinZ - (shaftLen / 2)) * CFrame.Angles(0, math.rad(90), 0))
+
+    local ridge = makePart(character, "CLONE_Ridge", Vector3.new(0.12, shaftDia + 0.04, shaftDia + 0.04), RIDGE)
+    addMesh(ridge, Enum.MeshType.Cylinder, Vector3.new(1, 1, 1))
+    weldTo(ridge, lowerTorso, CFrame.new(0, groinY, groinZ - shaftLen + 0.10) * CFrame.Angles(0, math.rad(90), 0))
+
+    local tip = makePart(character, "CLONE_Tip", Vector3.new(0.36, 0.34, 0.38), TIP)
+    addMesh(tip, Enum.MeshType.Sphere, Vector3.new(1, 1, 1.05))
+    weldTo(tip, lowerTorso, CFrame.new(0, groinY, groinZ - shaftLen - 0.06))
+end
+
+local function ensureHRP(model)
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    if hrp then return hrp end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") and d.Name == "HumanoidRootPart" then return d end
+    end
+    return nil
+end
+
+local function getGroundY(position, ignoreList)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = ignoreList or {}
+    local result = workspace:Raycast(position + Vector3.new(0, 8, 0), Vector3.new(0, -80, 0), params)
+    if result then return result.Position.Y end
+    return position.Y - 3
+end
+
+local function cloneBase(character, name)
+    local clone = nil
+    local ok, result = pcall(function()
+        local desc = Players:GetHumanoidDescriptionFromUserId(player.UserId)
+        return Players:CreateHumanoidModelFromDescription(desc, Enum.HumanoidRigType.R15)
+    end)
+    if ok and result then clone = result end
+
+    if not clone then
+        for _, d in ipairs(character:GetDescendants()) do pcall(function() d.Archivable = true end) end
+        local ok2, c2 = pcall(function() return character:Clone() end)
+        if ok2 and c2 then clone = c2 end
+    end
+    if not clone then return nil end
+
+    clone.Name = name
+    clone.Parent = workspace
+
+    for _, d in ipairs(clone:GetDescendants()) do
+        if d:IsA("Script") or d:IsA("LocalScript") or d:IsA("ModuleScript") or d:IsA("Tool") or d:IsA("Sound") then
+            pcall(function() d:Destroy() end)
+        end
+    end
+    for _, d in ipairs(clone:GetDescendants()) do
+        if d:IsA("BasePart") then
+            d.Anchored = false
+            d.CanCollide = false
+            d.Transparency = 0
+            d.LocalTransparencyModifier = 0
+        end
+        if d:IsA("Decal") then d.Transparency = 0 end
+    end
+
+    local hum = clone:FindFirstChildOfClass("Humanoid")
+    if hum then
+        hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+        hum:ChangeState(Enum.HumanoidStateType.Physics)
+        hum.AutoRotate = false
+        hum.PlatformStand = true
+        hum.WalkSpeed = 0
+        hum.JumpPower = 0
+    end
+
+    stripCharacter(clone)
+    clearNSFW(clone)
+    applySkin(clone, Color3.fromRGB(246, 215, 187))
+    return clone
+end
+
+local function setMotorC0(char, partName, motorName, key, offsetCFrame)
+    local motor = getMotor(char, partName, motorName)
+    if not motor then return end
+    cacheC0(key, motor)
+    motor.C0 = ACTIVE.originalC0[key] * offsetCFrame
+end
+
+local function restorePose(char, prefix)
+    local map = {
+        {prefix.."Root", "LowerTorso", "Root"},
+        {prefix.."Waist", "UpperTorso", "Waist"},
+        {prefix.."Neck", "Head", "Neck"},
+        {prefix.."LHip", "LeftUpperLeg", "LeftHip"},
+        {prefix.."RHip", "RightUpperLeg", "RightHip"},
+        {prefix.."LKnee", "LeftLowerLeg", "LeftKnee"},
+        {prefix.."RKnee", "RightLowerLeg", "RightKnee"},
+        {prefix.."LShoulder", "LeftUpperArm", "LeftShoulder"},
+        {prefix.."RShoulder", "RightUpperArm", "RightShoulder"},
+        {prefix.."LElbow", "LeftLowerArm", "LeftElbow"},
+        {prefix.."RElbow", "RightLowerArm", "RightElbow"},
+    }
+    for _, entry in ipairs(map) do
+        restoreMotor(entry[1], char, entry[2], entry[3])
+    end
+end
+
+local function applyDoggystylePoseOn(targetChar, prefix)
+    setMotorC0(targetChar, "LowerTorso", "Root", prefix.."Root", CFrame.Angles(math.rad(-60), 0, 0))
+    setMotorC0(targetChar, "UpperTorso", "Waist", prefix.."Waist", CFrame.Angles(math.rad(-15), 0, 0))
+    setMotorC0(targetChar, "Head", "Neck", prefix.."Neck", CFrame.Angles(math.rad(-10), 0, 0))
+
+    setMotorC0(targetChar, "LeftUpperLeg", "LeftHip", prefix.."LHip", CFrame.Angles(math.rad(55), math.rad(-10), 0))
+    setMotorC0(targetChar, "RightUpperLeg", "RightHip", prefix.."RHip", CFrame.Angles(math.rad(55), math.rad(10), 0))
+    setMotorC0(targetChar, "LeftLowerLeg", "LeftKnee", prefix.."LKnee", CFrame.Angles(math.rad(-85), 0, 0))
+    setMotorC0(targetChar, "RightLowerLeg", "RightKnee", prefix.."RKnee", CFrame.Angles(math.rad(-85), 0, 0))
+
+    setMotorC0(targetChar, "LeftUpperArm", "LeftShoulder", prefix.."LShoulder", CFrame.Angles(math.rad(95), 0, math.rad(-8)))
+    setMotorC0(targetChar, "RightUpperArm", "RightShoulder", prefix.."RShoulder", CFrame.Angles(math.rad(95), 0, math.rad(8)))
+    setMotorC0(targetChar, "LeftLowerArm", "LeftElbow", prefix.."LElbow", CFrame.Angles(math.rad(5), 0, 0))
+    setMotorC0(targetChar, "RightLowerArm", "RightElbow", prefix.."RElbow", CFrame.Angles(math.rad(5), 0, 0))
+end
+
+local function applyStandingThrustPose(char, prefix, thrust)
+    -- Same standing-behind pose used by the male dummy (waist thrust, feet mostly locked)
+    local tMove = thrust
+    setMotorC0(char, "LowerTorso", "Root", prefix.."Root", CFrame.new(0, 0, -tMove))
+    setMotorC0(char, "UpperTorso", "Waist", prefix.."Waist", CFrame.Angles(0, 0, 0))
+    setMotorC0(char, "Head", "Neck", prefix.."Neck", CFrame.Angles(0, 0, 0))
+
+    setMotorC0(char, "LeftUpperLeg", "LeftHip", prefix.."LHip", CFrame.new(0, 0, tMove * 0.45) * CFrame.Angles(0, math.rad(-4), 0))
+    setMotorC0(char, "RightUpperLeg", "RightHip", prefix.."RHip", CFrame.new(0, 0, tMove * 0.45) * CFrame.Angles(0, math.rad(4), 0))
+    setMotorC0(char, "LeftLowerLeg", "LeftKnee", prefix.."LKnee", CFrame.Angles(0, 0, 0))
+    setMotorC0(char, "RightLowerLeg", "RightKnee", prefix.."RKnee", CFrame.Angles(0, 0, 0))
+
+    -- Arms down naturally at sides
+    setMotorC0(char, "LeftUpperArm", "LeftShoulder", prefix.."LShoulder", CFrame.Angles(math.rad(10), 0, math.rad(-15)))
+    setMotorC0(char, "RightUpperArm", "RightShoulder", prefix.."RShoulder", CFrame.Angles(math.rad(10), 0, math.rad(15)))
+    setMotorC0(char, "LeftLowerArm", "LeftElbow", prefix.."LElbow", CFrame.Angles(math.rad(-5), 0, 0))
+    setMotorC0(char, "RightLowerArm", "RightElbow", prefix.."RElbow", CFrame.Angles(math.rad(-5), 0, 0))
+end
+
+local function updateJiggle(dt, t)
+    local impact = math.sin(t * 10)
+    local impact2 = math.cos(t * 10 + 0.35)
+    for _, j in ipairs(ACTIVE.jiggleWelds) do
+        if j.weld and j.weld.Parent then
+            local target
+            if j.axis == "z" then
+                target = Vector3.new(impact2 * 0.04 * j.amp, -math.abs(impact) * 0.05 * j.amp, impact * 0.14 * j.amp)
+            else
+                target = Vector3.new(impact2 * 0.03 * j.amp, impact * 0.12 * j.amp, math.abs(impact) * 0.05 * j.amp)
+            end
+            local stiffness = 24
+            local damping = 0.76
+            j.vel = (j.vel + (target - j.offset) * stiffness * dt) * damping
+            j.offset = j.offset + j.vel * dt * 60
+            j.weld.C0 = j.baseC0 * CFrame.new(j.offset) * CFrame.Angles(j.offset.Y * 0.15, 0, j.offset.X * 0.15)
+        end
+    end
+end
+
+local function makeMaleClone(character)
+    local clone = cloneBase(character, "Nyx_MaleClone")
+    if not clone then return nil end
+    addMaleParts(clone)
+    task.delay(0.2, function()
+        if clone and clone.Parent then
+            applySkin(clone, Color3.fromRGB(246, 215, 187))
+            ensureFace(clone)
+        end
+    end)
+
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    local cHrp = ensureHRP(clone)
+    if hrp and cHrp then
+        local spawnPos = hrp.Position + (hrp.CFrame.LookVector * CONFIG.SpawnDistance)
+        local groundY = getGroundY(spawnPos, {character, clone})
+        local look = hrp.CFrame.LookVector
+        local yaw = math.atan2(-look.X, -look.Z)
+        ACTIVE.maleHomeCF = CFrame.new(spawnPos.X, groundY + 3, spawnPos.Z) * CFrame.Angles(0, yaw, 0)
+        cHrp.Anchored = true
+        cHrp.CFrame = ACTIVE.maleHomeCF
+        cHrp.Transparency = 1
+    end
+
+    ACTIVE.maleClone = clone
+    return clone
+end
+
+local function makeFemaleClone(character)
+    local clone = cloneBase(character, "Nyx_FemaleClone")
+    if not clone then return nil end
+    local jig = {}
+    addFemaleParts(clone, jig)
+    ACTIVE.femaleJiggleWelds = jig
+
+    task.delay(0.2, function()
+        if clone and clone.Parent then
+            applySkin(clone, Color3.fromRGB(246, 215, 187))
+            ensureFace(clone)
+        end
+    end)
+
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    local cHrp = ensureHRP(clone)
+    if hrp and cHrp then
+        local right = hrp.CFrame.RightVector
+        local spawnPos = hrp.Position + (hrp.CFrame.LookVector * CONFIG.SpawnDistance) + (right * CONFIG.FemaleSpawnOffsetX)
+        local groundY = getGroundY(spawnPos, {character, clone})
+        local look = hrp.CFrame.LookVector
+        local yaw = math.atan2(-look.X, -look.Z)
+        ACTIVE.femaleHomeCF = CFrame.new(spawnPos.X, groundY + 1.9, spawnPos.Z) * CFrame.Angles(0, yaw, 0)
+        cHrp.Anchored = true
+        cHrp.CFrame = ACTIVE.femaleHomeCF
+        cHrp.Transparency = 1
+        applyDoggystylePoseOn(clone, "f")
+    end
+
+    ACTIVE.femaleClone = clone
+    return clone
+end
+
+local function restorePlayerPose(character)
+    restorePose(character, "p")
+end
+
+local function clearPlayerNSFW(character)
+    clearNSFW(character)
+    ACTIVE.jiggleWelds = {}
+end
+
+local function startInteractionLoop(character)
+    if ACTIVE.conn then ACTIVE.conn:Disconnect() ACTIVE.conn = nil end
+    local t = 0
+    ACTIVE.activeMode = nil
+    ACTIVE.lastImpact = -1
+
+    ACTIVE.conn = RunService.Heartbeat:Connect(function(dt)
+        if not character or not character.Parent then return end
+        local hrp = character:FindFirstChild("HumanoidRootPart")
+        local hum = character:FindFirstChildOfClass("Humanoid")
+        if not hrp or not hum then return end
+
+        local male = ACTIVE.maleClone
+        local female = ACTIVE.femaleClone
+        local maleHrp = male and ensureHRP(male) or nil
+        local femaleHrp = female and ensureHRP(female) or nil
+        local now = os.clock()
+
+        if ACTIVE.activeMode == "getFucked" and male and male.Parent and maleHrp then
+            if ACTIVE.stopRequested then
+                ACTIVE.activeMode = nil
+                t = 0
+                ACTIVE.stopRequested = false
+                ACTIVE.cooldownUntil = now + 1.5
+                hrp.Anchored = false
+                hum.PlatformStand = false
+                hum.AutoRotate = true
+                restorePlayerPose(character)
+                clearPlayerNSFW(character)
+                restorePose(male, "c")
+                maleHrp.Anchored = true
+                if ACTIVE.maleHomeCF then maleHrp.CFrame = ACTIVE.maleHomeCF end
+                return
+            end
+
+            t += dt
+            local groundY = ACTIVE.groundY or getGroundY(ACTIVE.basePos or hrp.Position, {character, male, female})
+            local yaw = ACTIVE.yaw or math.atan2(-hrp.CFrame.LookVector.X, -hrp.CFrame.LookVector.Z)
+            local basePos = ACTIVE.basePos or hrp.Position
+            local flat = CFrame.new(basePos.X, groundY, basePos.Z) * CFrame.Angles(0, yaw, 0)
+
+            local thrust = math.sin(t * 10) * 0.35
+            local push = math.sin(t * 10) * 0.08
+
+            local impact = math.sin(t * 10)
+            if ACTIVE.lastImpact < 0.95 and impact >= 0.95 then playClap() end
+            ACTIVE.lastImpact = impact
+
+            -- Player on hands and knees (gets female parts during this mode)
+            hrp.Anchored = true
+            hum.PlatformStand = true
+            hum.AutoRotate = false
+            hrp.CFrame = flat * CFrame.new(0, 1.9, push) * CFrame.Angles(0, 0, 0)
+            applyDoggystylePoseOn(character, "p")
+
+            -- Male clone behind, same standing thrust pose
+            maleHrp.Anchored = true
+            maleHrp.CFrame = flat * CFrame.new(0, 2.5, 1.45) * CFrame.Angles(0, 0, 0)
+            applyStandingThrustPose(male, "c", thrust)
+            updateJiggle(dt, t)
+
+        elseif ACTIVE.activeMode == "fuckFemale" and female and female.Parent and femaleHrp then
+            if ACTIVE.stopRequested then
+                ACTIVE.activeMode = nil
+                t = 0
+                ACTIVE.stopRequested = false
+                ACTIVE.cooldownUntil = now + 1.5
+                hrp.Anchored = false
+                hum.PlatformStand = false
+                hum.AutoRotate = true
+                restorePlayerPose(character)
+                clearPlayerNSFW(character)
+                femaleHrp.Anchored = true
+                if ACTIVE.femaleHomeCF then femaleHrp.CFrame = ACTIVE.femaleHomeCF end
+                applyDoggystylePoseOn(female, "f")
+                return
+            end
+
+            t += dt
+            local groundY = ACTIVE.groundY or getGroundY(ACTIVE.basePos or hrp.Position, {character, male, female})
+            local yaw = ACTIVE.yaw or math.atan2(-hrp.CFrame.LookVector.X, -hrp.CFrame.LookVector.Z)
+            local basePos = ACTIVE.basePos or hrp.Position
+            local flat = CFrame.new(basePos.X, groundY, basePos.Z) * CFrame.Angles(0, yaw, 0)
+
+            local thrust = math.sin(t * 10) * 0.35
+            local push = math.sin(t * 10) * 0.08
+
+            local impact = math.sin(t * 10)
+            if ACTIVE.lastImpact < 0.95 and impact >= 0.95 then playClap() end
+            ACTIVE.lastImpact = impact
+
+            -- Female clone in doggystyle in front
+            femaleHrp.Anchored = true
+            femaleHrp.CFrame = flat * CFrame.new(0, 1.9, 0) * CFrame.Angles(0, 0, 0)
+            applyDoggystylePoseOn(female, "f")
+            ACTIVE.jiggleWelds = ACTIVE.femaleJiggleWelds or {}
+            updateJiggle(dt, t)
+
+            -- Player behind in the SAME standing pose/position as the male dummy uses
+            hrp.Anchored = true
+            hum.PlatformStand = true
+            hum.AutoRotate = false
+            hrp.CFrame = flat * CFrame.new(0, 2.5, 1.45) * CFrame.Angles(0, 0, 0)
+            applyStandingThrustPose(character, "p", thrust)
+
+        else
+            -- Idle: keep clones parked
+            if maleHrp then
+                maleHrp.Anchored = true
+                if ACTIVE.maleHomeCF then maleHrp.CFrame = ACTIVE.maleHomeCF end
+            end
+            if femaleHrp then
+                femaleHrp.Anchored = true
+                if ACTIVE.femaleHomeCF then femaleHrp.CFrame = ACTIVE.femaleHomeCF end
+                applyDoggystylePoseOn(female, "f")
+            end
+
+            if now >= ACTIVE.cooldownUntil then
+                local function near(cloneHrp)
+                    return cloneHrp and (hrp.Position - cloneHrp.Position).Magnitude <= CONFIG.TriggerDistance
+                end
+
+                if near(maleHrp) then
+                    ACTIVE.activeMode = "getFucked"
+                    t = 0
+                    ACTIVE.stopRequested = false
+                    ACTIVE.lastImpact = -1
+                    local look = hrp.CFrame.LookVector
+                    ACTIVE.yaw = math.atan2(-look.X, -look.Z)
+                    ACTIVE.basePos = hrp.Position
+                    ACTIVE.groundY = getGroundY(hrp.Position, {character, male, female})
+                    clearPlayerNSFW(character)
+                    ACTIVE.jiggleWelds = {}
+                    addFemaleParts(character, ACTIVE.jiggleWelds)
+                elseif near(femaleHrp) then
+                    ACTIVE.activeMode = "fuckFemale"
+                    t = 0
+                    ACTIVE.stopRequested = false
+                    ACTIVE.lastImpact = -1
+                    local look = hrp.CFrame.LookVector
+                    ACTIVE.yaw = math.atan2(-look.X, -look.Z)
+                    ACTIVE.basePos = femaleHrp.Position
+                    ACTIVE.groundY = getGroundY(femaleHrp.Position, {character, male, female})
+                    clearPlayerNSFW(character)
+                    addMaleParts(character)
+                    ACTIVE.jiggleWelds = ACTIVE.femaleJiggleWelds or {}
+                end
+            end
+        end
+    end)
+end
+
+UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.KeyCode == CONFIG.ReleaseKey then
+        ACTIVE.stopRequested = true
+    end
+end)
+
+local function applyAll(character)
+    local humanoid = character:WaitForChild("Humanoid", 10)
+    if not humanoid then return end
+    if humanoid.RigType ~= Enum.HumanoidRigType.R15 then
+        warn("[Nyx] This script requires an R15 character.")
+        return
+    end
+
+    ACTIVE.originalC0 = {}
+    ACTIVE.stopRequested = false
+    ACTIVE.cooldownUntil = 0
+    ACTIVE.activeMode = nil
+    ACTIVE.basePos = nil
+    ACTIVE.yaw = nil
+    ACTIVE.groundY = nil
+    ACTIVE.jiggleWelds = {}
+    ACTIVE.femaleJiggleWelds = {}
+    ACTIVE.lastImpact = -1
+
+    stripCharacter(character)
+    applySkin(character, Color3.fromRGB(246, 215, 187))
+    clearNSFW(character)
+    ensureFace(character)
+
+    if ACTIVE.maleClone and ACTIVE.maleClone.Parent then ACTIVE.maleClone:Destroy() end
+    if ACTIVE.femaleClone and ACTIVE.femaleClone.Parent then ACTIVE.femaleClone:Destroy() end
+    ACTIVE.maleClone = nil
+    ACTIVE.femaleClone = nil
+
+    local male = makeMaleClone(character)
+    local female = makeFemaleClone(character)
+    if not male or not female then
+        warn("[Nyx] Could not create one of the clones.")
+        return
+    end
+
+    startInteractionLoop(character)
+    print("[Nyx] Ready. Walk up to the male (dick/balls) dummy to get fucked. Walk up to the female (boobs/vagina) dummy to fuck her. Press Q to stop.")
+end
+
+if player.Character then
+    task.spawn(function() applyAll(player.Character) end)
+end
+
+player.CharacterAdded:Connect(function(char)
+    task.wait(0.8)
+    applyAll(char)
+end)
